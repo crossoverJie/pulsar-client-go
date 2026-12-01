@@ -535,7 +535,7 @@ func TestGrabConn_HandlerRegisteredBeforeSubscribe(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.NoError(t, err)
 
 	// Drain the connectedCh goroutine spawned on success to assert it fires
@@ -557,7 +557,7 @@ func TestGrabConn_HandlerRemovedOnSubscribeFailure(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.Error(t, err)
 
 	assert.True(t, cnx.handlerRemoved.Load(),
@@ -575,7 +575,7 @@ func TestGrabConn_HandlerRemovedOnSubscribeTimeout(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorIs(t, err, internal.ErrRequestTimeOut)
 
 	assert.True(t, cnx.handlerRemoved.Load(),
@@ -595,7 +595,7 @@ func TestGrabConn_ConnResetOnFirstCallFailure(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumerNoConn(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.Error(t, err)
 
 	assert.Nil(t, pc.conn.Load(),
@@ -623,7 +623,7 @@ func TestGrabConn_BrokerFrameDuringSubscribe(t *testing.T) {
 	}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.NoError(t, err)
 
 	// Drain the connectedCh goroutine spawned on success.
@@ -671,7 +671,7 @@ func TestGrabConn_MessageReceivedDuringSubscribe_NilConn(t *testing.T) {
 
 	// This must not panic.
 	assert.NotPanics(t, func() {
-		_ = pc.grabConn("")
+		_ = pc.grabConn(assignedBrokerTarget{})
 	})
 }
 
@@ -685,7 +685,7 @@ func TestGrabConn_GetConnectionFailure(t *testing.T) {
 	// Override the pool to return an error
 	pc.client.cnxPool = &grabConnMockPool{err: fmt.Errorf("connection refused")}
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection refused")
 
 	assert.False(t, cnx.handlerRegistered.Load(),
@@ -700,7 +700,7 @@ func TestGrabConn_AddConsumeHandlerFailure(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumer(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection closed")
 
 	assert.False(t, rpc.handlerRegisteredDuringRPC.Load(),
@@ -715,7 +715,7 @@ func TestGrabConn_ConnResetOnAddHandlerFailure(t *testing.T) {
 	rpc := &grabConnSpyRPCClient{cnx: cnx}
 	pc := newGrabConnTestConsumerNoConn(cnx, rpc)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
 	assert.ErrorContains(t, err, "connection closed")
 
 	assert.Nil(t, pc.conn.Load(),
@@ -896,6 +896,11 @@ func (r *grabConnSpyRPCClient) RequestOnCnxNoWait(_ internal.Connection, _ pb.Ba
 	return nil
 }
 
+func (r *grabConnSpyRPCClient) RequestOnCnxWithContext(_ context.Context, cnx internal.Connection,
+	reqID uint64, cmdType pb.BaseCommand_Type, msg proto.Message) (*internal.RPCResult, error) {
+	return r.RequestOnCnx(cnx, reqID, cmdType, msg)
+}
+
 func (r *grabConnSpyRPCClient) RequestOnCnx(_ internal.Connection, _ uint64,
 	cmdType pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
 
@@ -952,4 +957,202 @@ func (m *grabConnMockPool) GetConnection(_ *url.URL, _ *url.URL, _ int32) (inter
 		return nil, m.err
 	}
 	return m.cnx, nil
+}
+
+type closeRecordingConnection struct {
+	dummyConnection
+	closedRequests []uint64
+}
+
+func (c *closeRecordingConnection) CloseRequest(requestID uint64, _ error) {
+	c.closedRequests = append(c.closedRequests, requestID)
+}
+
+func TestConnectionClosedCancelsInflightAckOnBrokerClose(t *testing.T) {
+	cnx := &closeRecordingConnection{}
+	pc := &partitionConsumer{
+		client:          &client{},
+		log:             log.DefaultNopLogger(),
+		connectClosedCh: make(chan *connectionClosed, 1),
+	}
+	pc.inflightAck.Store(&inflightAckRequest{requestID: 42, cnx: cnx})
+
+	pc.ConnectionClosed(cnx, &pb.CommandCloseConsumer{})
+
+	assert.Equal(t, []uint64{42}, cnx.closedRequests)
+	select {
+	case <-pc.connectClosedCh:
+	default:
+		t.Fatal("reconnect was not requested")
+	}
+}
+
+func TestConnectionClosedKeepsInflightAckOnConnectionFailure(t *testing.T) {
+	cnx := &closeRecordingConnection{}
+	pc := &partitionConsumer{
+		log:             log.DefaultNopLogger(),
+		connectClosedCh: make(chan *connectionClosed, 1),
+	}
+	pc.inflightAck.Store(&inflightAckRequest{requestID: 42, cnx: cnx})
+
+	pc.ConnectionClosed(cnx, nil)
+
+	assert.Empty(t, cnx.closedRequests)
+	select {
+	case <-pc.connectClosedCh:
+	default:
+		t.Fatal("reconnect was not requested")
+	}
+}
+
+func TestConnectionClosedSkipsInflightAckFromOtherConnection(t *testing.T) {
+	cnx := &closeRecordingConnection{}
+	other := &closeRecordingConnection{}
+	pc := &partitionConsumer{
+		client:          &client{},
+		log:             log.DefaultNopLogger(),
+		connectClosedCh: make(chan *connectionClosed, 1),
+	}
+	pc.inflightAck.Store(&inflightAckRequest{requestID: 42, cnx: other})
+
+	pc.ConnectionClosed(cnx, &pb.CommandCloseConsumer{})
+
+	assert.Empty(t, cnx.closedRequests)
+	select {
+	case <-pc.connectClosedCh:
+	default:
+		t.Fatal("reconnect was not requested")
+	}
+}
+
+func TestConnectionClosedMarksConnForAckOnlyOnBrokerClose(t *testing.T) {
+	brokerClosed := &closeRecordingConnection{}
+	connectionFailed := &closeRecordingConnection{}
+	pc := &partitionConsumer{
+		client:          &client{},
+		log:             log.DefaultNopLogger(),
+		connectClosedCh: make(chan *connectionClosed, 4),
+	}
+
+	pc.ConnectionClosed(brokerClosed, &pb.CommandCloseConsumer{})
+	pc.ConnectionClosed(connectionFailed, nil)
+
+	assert.True(t, pc.connClosedForAck(brokerClosed))
+	assert.False(t, pc.connClosedForAck(connectionFailed))
+}
+
+func TestInternalAckFailsFastOnClosedConsumerConnection(t *testing.T) {
+	cnx := &closeRecordingConnection{}
+	var iconn internal.Connection = cnx
+	pc := &partitionConsumer{
+		client:  &client{rpcClient: stubRPCClient{}},
+		log:     log.DefaultNopLogger(),
+		options: &partitionConsumerOpts{ackWithResponse: true},
+	}
+	pc.conn.Store(&iconn)
+	pc.markConnClosedForAck(cnx)
+
+	req := &ackRequest{
+		doneCh:  make(chan struct{}),
+		msgID:   trackingMessageID{messageID: &messageID{}},
+		ackType: individualAck,
+	}
+	pc.internalAck(req)
+
+	assert.ErrorIs(t, req.err, errAckConsumerClosed)
+	assert.Empty(t, cnx.closedRequests)
+	<-req.doneCh
+}
+
+func TestInternalAckListFailsFastOnClosedConsumerConnection(t *testing.T) {
+	cnx := &closeRecordingConnection{}
+	var iconn internal.Connection = cnx
+	pc := &partitionConsumer{
+		client: &client{rpcClient: stubRPCClient{}},
+		log:    log.DefaultNopLogger(),
+	}
+	pc.conn.Store(&iconn)
+	pc.markConnClosedForAck(cnx)
+
+	errCh := make(chan error, 1)
+	pc.internalAckList(&ackListRequest{errCh: errCh})
+
+	select {
+	case err := <-errCh:
+		assert.ErrorIs(t, err, errAckConsumerClosed)
+	default:
+		t.Fatal("queued ack was not failed on the closed connection")
+	}
+	assert.Empty(t, cnx.closedRequests)
+}
+
+func TestClosedAckConnsTakeAndRestore(t *testing.T) {
+	oldCnx := &closeRecordingConnection{}
+	newCnx := &closeRecordingConnection{}
+	pc := &partitionConsumer{}
+	pc.markConnClosedForAck(oldCnx)
+	pc.markConnClosedForAck(newCnx)
+	assert.True(t, pc.connClosedForAck(oldCnx))
+	assert.True(t, pc.connClosedForAck(newCnx))
+
+	// The pool can hand back the connection the consumer was closed on, so
+	// grabConn takes every marker before registering the new subscription.
+	taken := pc.takeClosedAckConns()
+	assert.Len(t, taken, 2)
+	assert.False(t, pc.connClosedForAck(oldCnx))
+	assert.False(t, pc.connClosedForAck(newCnx))
+
+	// A CLOSE_CONSUMER processed for the new subscription after the handler
+	// is registered must survive.
+	pc.markConnClosedForAck(newCnx)
+
+	// A failed attempt puts the taken markers back and keeps the new one.
+	pc.restoreClosedAckConns(taken)
+	assert.True(t, pc.connClosedForAck(oldCnx))
+	assert.True(t, pc.connClosedForAck(newCnx))
+
+	assert.Len(t, pc.takeClosedAckConns(), 2)
+	assert.False(t, pc.connClosedForAck(oldCnx))
+	assert.False(t, pc.connClosedForAck(newCnx))
+}
+
+type stubRPCClient struct {
+	internal.RPCClient
+}
+
+func (stubRPCClient) NewRequestID() uint64 { return 1 }
+
+func TestInternalAckWithTxnFailsFastOnClosedConsumerConnection(t *testing.T) {
+	cnx := &closeRecordingConnection{}
+	var iconn internal.Connection = cnx
+	pc := &partitionConsumer{
+		client:  &client{rpcClient: stubRPCClient{}},
+		log:     log.DefaultNopLogger(),
+		options: &partitionConsumerOpts{topic: "t", subscription: "s"},
+	}
+	pc.conn.Store(&iconn)
+	pc.markConnClosedForAck(cnx)
+
+	txn := &transaction{
+		registerAckSubscriptions: map[subscription]bool{
+			{topic: "t", subscription: "s"}: true,
+		},
+		opsFlow:   make(chan bool, 1),
+		opTimeout: time.Second,
+	}
+	txn.state.Store(int32(TxnOpen))
+	txn.opsFlow <- true
+
+	req := &ackWithTxnRequest{
+		doneCh:      make(chan struct{}),
+		msgID:       trackingMessageID{messageID: &messageID{}},
+		Transaction: txn,
+	}
+	pc.internalAckWithTxn(req)
+
+	assert.ErrorIs(t, req.err, errAckConsumerClosed)
+	assert.Empty(t, cnx.closedRequests)
+	assert.Zero(t, txn.opsCount.Load())
+	assert.Equal(t, int32(TxnError), txn.state.Load())
+	<-req.doneCh
 }

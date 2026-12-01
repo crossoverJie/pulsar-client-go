@@ -187,6 +187,15 @@ type ConsumerEventListener interface {
 	BecameInactive(consumer Consumer, topicName string, partition int32)
 }
 
+// inflightAckRequest is the ack-with-response currently being waited for
+// by the events loop.
+type inflightAckRequest struct {
+	requestID uint64
+	cnx       internal.Connection
+}
+
+var errAckConsumerClosed = errors.New("consumer closed before ack response was received")
+
 type partitionConsumer struct {
 	client *client
 
@@ -197,6 +206,14 @@ type partitionConsumer struct {
 
 	conn         atomic.Pointer[internal.Connection]
 	cnxKeySuffix int32
+
+	inflightAck atomic.Pointer[inflightAckRequest]
+	// Connections on which the broker closed this consumer. Acks that would
+	// go out on them fail fast with errAckConsumerClosed instead of waiting
+	// for a broker that no longer answers. grabConn takes them before it
+	// registers a new subscription and puts them back if that fails.
+	closedAckConnsMu sync.Mutex
+	closedAckConns   map[internal.Connection]struct{}
 
 	topic        string
 	name         string
@@ -245,7 +262,8 @@ type partitionConsumer struct {
 
 	lastMessageInBroker *trackingMessageID
 
-	redirectedClusterURI string
+	redirectedClusterURI atomic.Pointer[string]
+	connectCanceler      connectCanceler
 	backoffPolicyFunc    func() backoff.Policy
 
 	dispatcherSeekingControlCh chan struct{}
@@ -515,7 +533,12 @@ func newPartitionConsumer(parent Consumer, client *client, options *partitionCon
 	pc.nackTracker = newNegativeAcksTracker(pc, options.nackRedeliveryDelay, options.nackBackoffPolicy, pc.log,
 		options.nackPrecisionBit)
 
-	err := pc.grabConn("")
+	err := pc.grabConn(assignedBrokerTarget{})
+	if errors.Is(err, errBrokerClosedDuringConnect) && pc.getRedirectedClusterURI() != "" {
+		// The broker redirected this consumer to a migrated cluster while handling
+		// the initial CommandSubscribe request; retry once against the migrated cluster.
+		err = pc.grabConn(assignedBrokerTarget{})
+	}
 	if err != nil {
 		pc.log.WithError(err).Error("Failed to create consumer")
 		pc.nackTracker.Close()
@@ -702,7 +725,17 @@ func (pc *partitionConsumer) internalAckWithTxn(req *ackWithTxnRequest) {
 	}
 
 	cmdAck.RequestId = proto.Uint64(reqID)
-	_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), reqID, pb.BaseCommand_ACK, cmdAck)
+	cnx := pc._getConn()
+	pc.inflightAck.Store(&inflightAckRequest{requestID: reqID, cnx: cnx})
+	if pc.connClosedForAck(cnx) {
+		pc.inflightAck.Store(nil)
+		pc.log.Debug("Skip ack on a connection that closed this consumer")
+		req.Transaction.endSendOrAckOp(errAckConsumerClosed)
+		req.err = errAckConsumerClosed
+		return
+	}
+	_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, cmdAck)
+	pc.inflightAck.Store(nil)
 	if err != nil {
 		pc.log.WithError(err).Error("Ack with response error")
 	}
@@ -1270,7 +1303,18 @@ func (pc *partitionConsumer) internalAck(req *ackRequest) {
 
 	if pc.options.ackWithResponse {
 		cmdAck.RequestId = proto.Uint64(reqID)
-		_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), reqID, pb.BaseCommand_ACK, cmdAck)
+		cnx := pc._getConn()
+		pc.inflightAck.Store(&inflightAckRequest{requestID: reqID, cnx: cnx})
+		// Checked after the store so a close landing in between is still
+		// caught by ConnectionClosed.
+		if pc.connClosedForAck(cnx) {
+			pc.inflightAck.Store(nil)
+			pc.log.Debug("Skip ack on a connection that closed this consumer")
+			req.err = errAckConsumerClosed
+			return
+		}
+		_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, cmdAck)
+		pc.inflightAck.Store(nil)
 		if err != nil {
 			pc.log.WithError(err).Error("Ack with response error")
 			req.err = err
@@ -1288,12 +1332,21 @@ func (pc *partitionConsumer) internalAck(req *ackRequest) {
 func (pc *partitionConsumer) internalAckList(request *ackListRequest) {
 	if request.errCh != nil {
 		reqID := pc.client.rpcClient.NewRequestID()
-		_, err := pc.client.rpcClient.RequestOnCnx(pc._getConn(), reqID, pb.BaseCommand_ACK, &pb.CommandAck{
+		cnx := pc._getConn()
+		pc.inflightAck.Store(&inflightAckRequest{requestID: reqID, cnx: cnx})
+		if pc.connClosedForAck(cnx) {
+			pc.inflightAck.Store(nil)
+			pc.log.Debug("Skip ack list on a connection that closed this consumer")
+			request.errCh <- errAckConsumerClosed
+			return
+		}
+		_, err := pc.client.rpcClient.RequestOnCnx(cnx, reqID, pb.BaseCommand_ACK, &pb.CommandAck{
 			AckType:    pb.CommandAck_Individual.Enum(),
 			ConsumerId: proto.Uint64(pc.consumerID),
 			MessageId:  request.msgIDs,
 			RequestId:  &reqID,
 		})
+		pc.inflightAck.Store(nil)
 		request.errCh <- err
 		return
 	}
@@ -1817,26 +1870,110 @@ func createEncryptionContext(msgMeta *pb.MessageMetadata) *EncryptionContext {
 	return &encCtx
 }
 
-func (pc *partitionConsumer) ConnectionClosed(closeConsumer *pb.CommandCloseConsumer) {
+func (pc *partitionConsumer) markConnClosedForAck(cnx internal.Connection) {
+	pc.closedAckConnsMu.Lock()
+	defer pc.closedAckConnsMu.Unlock()
+	if pc.closedAckConns == nil {
+		pc.closedAckConns = make(map[internal.Connection]struct{})
+	}
+	pc.closedAckConns[cnx] = struct{}{}
+}
+
+func (pc *partitionConsumer) connClosedForAck(cnx internal.Connection) bool {
+	pc.closedAckConnsMu.Lock()
+	defer pc.closedAckConnsMu.Unlock()
+	_, ok := pc.closedAckConns[cnx]
+	return ok
+}
+
+// takeClosedAckConns removes and returns every close marker. grabConn takes
+// them before registering the handler of a new subscription: the pool may hand
+// back the connection the broker closed the consumer on (CLOSE_CONSUMER keeps
+// the connection open), and a close of the new subscription can only be
+// delivered once its handler exists, so nothing valid is dropped.
+func (pc *partitionConsumer) takeClosedAckConns() []internal.Connection {
+	pc.closedAckConnsMu.Lock()
+	defer pc.closedAckConnsMu.Unlock()
+	conns := make([]internal.Connection, 0, len(pc.closedAckConns))
+	for c := range pc.closedAckConns {
+		conns = append(conns, c)
+	}
+	pc.closedAckConns = nil
+	return conns
+}
+
+// restoreClosedAckConns puts back the markers taken by takeClosedAckConns
+// when the reconnect that took them fails, so acks queued behind it still
+// fail fast.
+func (pc *partitionConsumer) restoreClosedAckConns(conns []internal.Connection) {
+	if len(conns) == 0 {
+		return
+	}
+	pc.closedAckConnsMu.Lock()
+	defer pc.closedAckConnsMu.Unlock()
+	if pc.closedAckConns == nil {
+		pc.closedAckConns = make(map[internal.Connection]struct{}, len(conns))
+	}
+	for _, c := range conns {
+		pc.closedAckConns[c] = struct{}{}
+	}
+}
+
+func (pc *partitionConsumer) ConnectionClosed(cnx internal.Connection, closeConsumer *pb.CommandCloseConsumer) {
 	// Trigger reconnection in the consumer goroutine
 	pc.log.Debug("connection closed and send to connectClosedCh")
 	pc.reconnectCount.Inc()
+
 	var assignedBrokerURL string
 	if closeConsumer != nil {
 		assignedBrokerURL = pc.client.selectServiceURL(
 			closeConsumer.GetAssignedBrokerServiceUrl(), closeConsumer.GetAssignedBrokerServiceUrlTls())
 	}
 
-	select {
-	case pc.connectClosedCh <- &connectionClosed{assignedBrokerURL: assignedBrokerURL}:
-	default:
-		// Reconnect has already been requested so we do not block the
-		// connection callback.
+	// The broker does not always answer in-flight acks when it closes the
+	// consumer, so fail the wait instead of waiting for the timeout. The
+	// marker is set before cancelling/signalling the reconnect: grabConn takes
+	// the markers, so one landing after that would outlive the re-subscribe.
+	if closeConsumer != nil {
+		pc.markConnClosedForAck(cnx)
+		if ack := pc.inflightAck.Load(); ack != nil && ack.cnx == cnx {
+			cnx.CloseRequest(ack.requestID, errAckConsumerClosed)
+		}
 	}
+
+	// If a CommandSubscribe RPC is currently in flight on this connection (for example,
+	// the broker sent CommandTopicMigrated + CommandCloseConsumer instead of a
+	// CommandSubscribe response), cancel its context immediately so grabConn does not
+	// stall until OperationTimeout. Ignore closes from stale connections.
+	if closeConsumer != nil {
+		switch pc.connectCanceler.cancelInFlight(cnx, &brokerClosedDuringConnectError{
+			assignedBroker: newAssignedBrokerTarget(assignedBrokerURL, cnx),
+		}) {
+		case connectCancelMatched, connectCancelOtherConn:
+			return
+		}
+	}
+
+	if cur := pc.loadConn(); cnx != nil && cur != nil && cur != cnx {
+		return
+	}
+
+	enqueueConnectionClosed(pc.connectClosedCh, &connectionClosed{
+		cnx:               cnx,
+		assignedBrokerURL: assignedBrokerURL,
+	}, pc.loadConn)
 }
 
 func (pc *partitionConsumer) SetRedirectedClusterURI(redirectedClusterURI string) {
-	pc.redirectedClusterURI = redirectedClusterURI
+	uri := redirectedClusterURI
+	pc.redirectedClusterURI.Store(&uri)
+}
+
+func (pc *partitionConsumer) getRedirectedClusterURI() string {
+	if uri := pc.redirectedClusterURI.Load(); uri != nil {
+		return *uri
+	}
+	return ""
 }
 
 func (pc *partitionConsumer) pause() {
@@ -2189,6 +2326,13 @@ func (pc *partitionConsumer) closeCompressionProviders() {
 }
 
 func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClosed) {
+	if connectionClosed != nil && connectionClosed.cnx != nil {
+		if cur := pc.loadConn(); cur != nil && cur != connectionClosed.cnx {
+			pc.log.Debug("Ignoring stale connectionClosed event for superseded connection")
+			return
+		}
+	}
+
 	if pc.isSeeking.CompareAndSwap(true, false) {
 		pc.log.Debug("seek operation triggers reconnection, and reset isSeeking")
 	}
@@ -2203,9 +2347,31 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 	}
 	bo := pc.backoffPolicyFunc()
 
-	var assignedBrokerURL string
+	var assignedBroker assignedBrokerTarget
 	if connectionClosed != nil && connectionClosed.HasURL() {
-		assignedBrokerURL = connectionClosed.assignedBrokerURL
+		assignedBroker = newAssignedBrokerTarget(connectionClosed.assignedBrokerURL, connectionClosed.cnx)
+	}
+
+	if maxRetry == 0 || pc.getConsumerState() != consumerReady {
+		return
+	}
+
+	// Match Java client's ConnectionHandler.connectionClosed behavior:
+	// when the broker did not assign a target broker URL, wait one initial backoff
+	// before the first reconnect attempt instead of immediately reconnecting.
+	if assignedBroker.url == "" {
+		initialDelay := bo.Next()
+		pc.log.WithFields(log.Fields{
+			"assignedBrokerURL":  assignedBroker.url,
+			"delayReconnectTime": initialDelay,
+		}).Info("Reconnecting to broker")
+		timer := time.NewTimer(initialDelay)
+		select {
+		case <-pc.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 
 	var giveUpNotified bool
@@ -2221,7 +2387,15 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 		}
 	}
 
+	seenRedirects := map[string]struct{}{}
+	if initialRedirect := pc.getRedirectedClusterURI(); initialRedirect != "" {
+		seenRedirects[initialRedirect] = struct{}{}
+	}
+	seenAssigned := map[string]struct{}{}
+
+	var immediateRetry bool
 	opFn := func() (struct{}, error) {
+		immediateRetry = false
 		if maxRetry == 0 {
 			return struct{}{}, nil
 		}
@@ -2232,10 +2406,14 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			return struct{}{}, nil
 		}
 
-		err := pc.grabConn(assignedBrokerURL)
-		if assignedBrokerURL != "" {
+		redirectedBeforeAttempt := pc.getRedirectedClusterURI()
+		if assignedBroker.url != "" {
+			seenAssigned[assignedBroker.url] = struct{}{}
+		}
+		err := pc.grabConn(assignedBroker)
+		if assignedBroker.url != "" {
 			// Attempt connecting to the assigned broker just once
-			assignedBrokerURL = ""
+			assignedBroker = assignedBrokerTarget{}
 		}
 		if err == nil {
 			// Successfully reconnected
@@ -2246,11 +2424,51 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 			}
 			return struct{}{}, nil
 		}
-		pc.log.WithError(err).Error("Failed to create consumer at reconnect")
-		if isNonRetriableSubscribeError(err) {
-			pc.log.WithError(err).Warn("Non-retriable error during reconnect, giving up")
-			notifyReconnectGiveUp(err)
-			return struct{}{}, nil
+		redirectedAfterAttempt := pc.getRedirectedClusterURI()
+		redirectedThisAttempt := redirectedAfterAttempt != "" && redirectedAfterAttempt != redirectedBeforeAttempt
+		_, redirectAlreadySeen := seenRedirects[redirectedAfterAttempt]
+		isNewRedirect := redirectedThisAttempt && !redirectAlreadySeen
+		if isNewRedirect {
+			seenRedirects[redirectedAfterAttempt] = struct{}{}
+		}
+		if errors.Is(err, errBrokerClosedDuringConnect) && isNewRedirect {
+			immediateRetry = true
+			pc.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+				Info("Consumer redirected to migrated cluster during reconnect, retrying")
+			return struct{}{}, err
+		}
+		if strings.Contains(err.Error(), errMsgTopicTerminated) {
+			if isNewRedirect {
+				immediateRetry = true
+				pc.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+					Warn("Topic reported terminated on source cluster after redirect was received, retrying on migrated cluster")
+				return struct{}{}, err
+			}
+			if redirectedThisAttempt {
+				pc.log.WithField("redirectedClusterURI", redirectedAfterAttempt).
+					Warn("Topic reported terminated on source cluster during repeated redirect, will retry with backoff")
+			} else {
+				pc.log.WithError(err).Error("Failed to create consumer at reconnect")
+				pc.log.WithError(err).Warn("Non-retriable error during reconnect, giving up")
+				notifyReconnectGiveUp(err)
+				return struct{}{}, nil
+			}
+		} else {
+			pc.log.WithError(err).Error("Failed to create consumer at reconnect")
+			if isNonRetriableSubscribeError(err) {
+				pc.log.WithError(err).Warn("Non-retriable error during reconnect, giving up")
+				notifyReconnectGiveUp(err)
+				return struct{}{}, nil
+			}
+		}
+
+		if !redirectedThisAttempt {
+			if nextAssigned := extractAssignedBrokerTarget(err); nextAssigned.url != "" {
+				assignedBroker = nextAssigned
+				if _, seen := seenAssigned[nextAssigned.url]; !seen {
+					immediateRetry = true
+				}
+			}
 		}
 
 		if maxRetry > 0 {
@@ -2266,18 +2484,22 @@ func (pc *partitionConsumer) reconnectToBroker(connectionClosed *connectionClose
 		return struct{}{}, err
 	}
 	_, _ = internal.Retry(pc.ctx, opFn, func(_ error) time.Duration {
+		if immediateRetry {
+			return 0
+		}
 		delayReconnectTime := bo.Next()
 		pc.log.WithFields(log.Fields{
-			"assignedBrokerURL":  assignedBrokerURL,
+			"assignedBrokerURL":  assignedBroker.url,
 			"delayReconnectTime": delayReconnectTime,
 		}).Info("Reconnecting to broker")
 		return delayReconnectTime
 	})
 }
 
-func (pc *partitionConsumer) lookupTopic(brokerServiceURL string) (*internal.LookupResult, error) {
-	if len(brokerServiceURL) == 0 {
-		lookupService, err := pc.client.rpcClient.LookupService(pc.redirectedClusterURI)
+func (pc *partitionConsumer) lookupTopic(target assignedBrokerTarget) (*internal.LookupResult, error) {
+	redirectedURI := pc.getRedirectedClusterURI()
+	if len(target.url) == 0 {
+		lookupService, err := pc.client.rpcClient.LookupService(redirectedURI)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get lookup service: %w", err)
 		}
@@ -2290,11 +2512,23 @@ func (pc *partitionConsumer) lookupTopic(brokerServiceURL string) (*internal.Loo
 		pc.log.Debug("Lookup result: ", lr)
 		return lr, err
 	}
-	return pc.client.lookupService.GetBrokerAddress(brokerServiceURL, pc._getConn().IsProxied())
+	lookupService, err := pc.client.rpcClient.LookupService(redirectedURI)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get lookup service: %w", err)
+	}
+	if target.hasProxy {
+		return lookupService.GetBrokerAddress(target.url, target.isProxied)
+	}
+	cnx := pc.loadConn()
+	if cnx == nil {
+		// Proxy mode cannot be inferred without an existing connection; fall back to fresh lookup.
+		return lookupService.Lookup(pc.topic)
+	}
+	return lookupService.GetBrokerAddress(target.url, cnx.IsProxied())
 }
 
-func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
-	lr, err := pc.lookupTopic(assignedBrokerURL)
+func (pc *partitionConsumer) grabConn(assignedBroker assignedBrokerTarget) error {
+	lr, err := pc.lookupTopic(assignedBroker)
 	if err != nil {
 		return err
 	}
@@ -2393,17 +2627,29 @@ func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
 		}
 	}
 
-	// Register handler BEFORE the subscribe RPC so no frames are missed
+	// Register handler BEFORE the subscribe RPC so no frames are missed.
+	// The close markers are taken first: the pool may hand back the very
+	// connection the broker closed the consumer on, and leaving its marker
+	// would fail every ack from now on. A close of the new subscription can
+	// only be delivered after the handler exists, so it is not wiped; a
+	// failed attempt puts the markers back.
+	closedAckConns := pc.takeClosedAckConns()
+	connectCtx, finishConnect := pc.connectCanceler.start(pc.ctx, cnx)
 	err = cnx.AddConsumeHandler(pc.consumerID, pc)
 	if err != nil {
+		finishConnect()
+		pc.restoreClosedAckConns(closedAckConns)
 		restoreConn()
 		pc.log.WithError(err).Error("Failed to add consumer handler")
 		return err
 	}
 
-	res, err := pc.client.rpcClient.RequestOnCnx(cnx, requestID, pb.BaseCommand_SUBSCRIBE, cmdSubscribe)
+	res, err := pc.client.rpcClient.RequestOnCnxWithContext(
+		connectCtx, cnx, requestID, pb.BaseCommand_SUBSCRIBE, cmdSubscribe)
+	err = mergeConnectCancelError(err, finishConnect())
 	if err != nil {
 		cnx.DeleteConsumeHandler(pc.consumerID)
+		pc.restoreClosedAckConns(closedAckConns)
 		restoreConn()
 		pc.log.WithError(err).Error("Failed to create consumer")
 		if err == internal.ErrRequestTimeOut {
@@ -2435,8 +2681,10 @@ func (pc *partitionConsumer) grabConn(assignedBrokerURL string) error {
 		return nil
 	case pb.BaseCommand_ERROR:
 		errMsg := res.Response.GetError()
+		pc.restoreClosedAckConns(closedAckConns)
 		return fmt.Errorf("%s: %s", errMsg.GetError().String(), errMsg.GetMessage())
 	default:
+		pc.restoreClosedAckConns(closedAckConns)
 		return newUnexpectedErrMsg(msgType, requestID)
 	}
 }
@@ -2693,6 +2941,13 @@ func (pc *partitionConsumer) _getConn() internal.Connection {
 	//            Before the first successful subscribe, conn may be nil.
 	//            We leave this cast unchecked and panic() if the invariant is broken.
 	return *pc.conn.Load()
+}
+
+func (pc *partitionConsumer) loadConn() internal.Connection {
+	if v := pc.conn.Load(); v != nil {
+		return *v
+	}
+	return nil
 }
 
 func convertToMessageIDData(msgID *trackingMessageID) *pb.MessageIdData {
